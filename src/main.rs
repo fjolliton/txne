@@ -125,13 +125,13 @@ fn run(
     out_stats: Arc<Mutex<Stats>>,
 ) {
     let mut stats = Stats::default();
-    let mut sync_remaining = 0usize;
+    let mut last_sync = std::time::Instant::now();
+
     loop {
-        if sync_remaining == 0 {
+        if last_sync.elapsed() >= std::time::Duration::from_secs(1) {
             *out_stats.lock().unwrap() = stats.clone();
-            sync_remaining = 64;
+            last_sync = std::time::Instant::now();
         }
-        sync_remaining -= 1;
 
         let pkt = cap.next_packet().ok();
         if let Some(pkt) = pkt {
@@ -319,6 +319,7 @@ async fn main() {
         .unwrap()
         .immediate_mode(true)
         .snaplen(64)
+        .timeout(1000)
         .open()
         .unwrap();
 
