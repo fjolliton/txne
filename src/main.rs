@@ -216,26 +216,20 @@ async fn metrics(State(state): State<ServerState>) -> String {
                       value_type: ValueType,
                       ip: Option<u32>,
                       protocol: Protocol| {
-        let counter = {
-            let entry = {
-                let entry = {
-                    let entry = stats.get(&ip).unwrap();
-                    match protocol {
-                        Protocol::Icmp => &entry.icmp,
-                        Protocol::Tcp => &entry.tcp,
-                        Protocol::Udp => &entry.udp,
-                        Protocol::Other => &entry.other,
-                    }
-                };
-                match direction {
-                    Direction::Inbound => &entry.inbound,
-                    Direction::Outbound => &entry.outbound,
-                }
-            };
-            match value_type {
-                ValueType::Packets => &entry.pkts,
-                ValueType::Bytes => &entry.bytes,
-            }
+        let proto_counters = stats.get(&ip).unwrap();
+        let dir_counters = match protocol {
+            Protocol::Icmp  => &proto_counters.icmp,
+            Protocol::Tcp   => &proto_counters.tcp,
+            Protocol::Udp   => &proto_counters.udp,
+            Protocol::Other => &proto_counters.other,
+        };
+        let base = match direction {
+            Direction::Inbound  => &dir_counters.inbound,
+            Direction::Outbound => &dir_counters.outbound,
+        };
+        let counter = match value_type {
+            ValueType::Packets => base.pkts,
+            ValueType::Bytes   => base.bytes,
         };
         let field = match direction {
             Direction::Inbound => "ip_dest",
