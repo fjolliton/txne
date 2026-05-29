@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    str::FromStr,
     sync::{Arc, RwLock},
     thread,
 };
@@ -9,6 +10,38 @@ use std::{
 use axum::{extract::State, routing::get, Router};
 use clap::Parser;
 use pcap::{Active, Capture, Linktype};
+
+#[derive(Clone, Copy, Debug)]
+struct Subnet {
+    addr: u32,
+    mask: u32,
+}
+
+impl Subnet {
+    fn contains(&self, ip: u32) -> bool {
+        ip & self.mask == self.addr
+    }
+}
+
+impl FromStr for Subnet {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (addr_str, size_str) = s.split_once('/').unwrap_or((s, "32"));
+        let addr: Ipv4Addr = addr_str
+            .parse()
+            .map_err(|e| format!("invalid IPv4 address {addr_str:?}: {e}"))?;
+        let size: u8 = size_str
+            .parse()
+            .map_err(|e| format!("invalid prefix length {size_str:?}: {e}"))?;
+        if size > 32 {
+            return Err(format!("prefix length {size} > 32"));
+        }
+        let mask = if size == 32 { !0 } else { !(!0u32 >> size) };
+        let addr = u32::from_be_bytes(addr.octets()) & mask;
+        Ok(Subnet { addr, mask })
+    }
+}
 
 /// Prometheus node exporter with per IP traffic statistics
 #[derive(Parser, Debug)]
@@ -27,12 +60,12 @@ struct Args {
     port: u16,
 
     /// Subnet(s) to consider as local
-    #[arg(short, long)]
-    subnets: String,
+    #[arg(short, long, required = true, value_delimiter = ',')]
+    subnets: Vec<Subnet>,
 
     /// Subnet(s) to ignore
-    #[arg(short, long)]
-    exclude: Option<String>,
+    #[arg(short, long, value_delimiter = ',')]
+    exclude: Vec<Subnet>,
 
     /// Maximum number of IP to track
     #[arg(short, long, default_value_t = 1024)]
@@ -263,46 +296,19 @@ async fn metrics(State(state): State<ServerState>) -> String {
     result
 }
 
-/// Parse a comma separated list of IPv4 subnets
-fn parse_subnets(subnets: &str) -> Option<Vec<(u32, u32)>> {
-    let mut result = Vec::new();
-    for part in subnets.split(',') {
-        let (address, size) = part.split_once('/').unwrap_or((part, "32"));
-        let address: Ipv4Addr = address.parse().ok()?;
-        let address = u32::from_be_bytes(address.octets());
-        let size = size.parse::<u8>().ok()?;
-        if size > 32 {
-            return None;
-        }
-        let mask = if size == 32 { !0 } else { !(!0 >> size) };
-        result.push((address & mask, mask));
-    }
-    Some(result)
-}
-
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
 
-    let subnets = parse_subnets(&args.subnets).unwrap_or_else(|| {
-        eprintln!("Invalid subnets");
-        std::process::exit(1);
-    });
-    let is_local = move |ip: u32| subnets.iter().any(|(addr, mask)| ip & mask == *addr);
+    let subnets = args.subnets;
+    let is_local = move |ip: u32| subnets.iter().any(|s| s.contains(ip));
 
-    let excluded_subnets = args.exclude.map(|s| {
-        parse_subnets(&s).unwrap_or_else(|| {
-            eprintln!("Invalid subnets");
-            std::process::exit(1);
-        })
-    });
-    let is_excluded = excluded_subnets.map(|excluded_subnets| {
-        move |ip: u32| {
-            excluded_subnets
-                .iter()
-                .any(|(addr, mask)| ip & mask == *addr)
-        }
-    });
+    let is_excluded = if args.exclude.is_empty() {
+        None
+    } else {
+        let excluded_subnets = args.exclude;
+        Some(move |ip: u32| excluded_subnets.iter().any(|s| s.contains(ip)))
+    };
 
     let device = pcap::Device::list()
         .expect("device lookup failed")
