@@ -285,14 +285,14 @@ async fn main() {
     let args = Args::parse();
 
     let subnets = parse_subnets(&args.subnets).unwrap_or_else(|| {
-        println!("Invalid subnets");
+        eprintln!("Invalid subnets");
         std::process::exit(1);
     });
     let is_local = move |ip: u32| subnets.iter().any(|(addr, mask)| ip & mask == *addr);
 
     let excluded_subnets = args.exclude.map(|s| {
         parse_subnets(&s).unwrap_or_else(|| {
-            println!("Invalid subnets");
+            eprintln!("Invalid subnets");
             std::process::exit(1);
         })
     });
@@ -321,7 +321,7 @@ async fn main() {
 
     let link = cap.get_datalink();
     if link != Linktype::ETHERNET {
-        println!(
+        eprintln!(
             "Interface not supported. {:?} is not an Ethernet interface.",
             args.interface
         );
