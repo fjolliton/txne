@@ -348,8 +348,8 @@ async fn main() {
 
     let bind_ip: IpAddr = args.bind.parse().unwrap();
 
-    axum::Server::bind(&SocketAddr::new(bind_ip, args.port))
-        .serve(app.into_make_service())
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(bind_ip, args.port))
         .await
         .unwrap();
+    axum::serve(listener, app).await.unwrap();
 }
