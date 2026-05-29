@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
     thread,
 };
 
@@ -114,7 +114,7 @@ type Stats = HashMap<Option<u32>, ProtocolCounters>;
 
 #[derive(Clone)]
 struct ServerState {
-    stats: Arc<Mutex<Stats>>,
+    stats: Arc<RwLock<Stats>>,
 }
 
 fn run(
@@ -122,58 +122,63 @@ fn run(
     is_local: impl Fn(u32) -> bool,
     is_excluded: Option<impl Fn(u32) -> bool>,
     max_tracking: usize,
-    out_stats: Arc<Mutex<Stats>>,
+    out_stats: Arc<RwLock<Stats>>,
 ) {
     let mut stats = Stats::default();
     let mut last_sync = std::time::Instant::now();
 
     loop {
         if last_sync.elapsed() >= std::time::Duration::from_secs(1) {
-            *out_stats.lock().unwrap() = stats.clone();
+            *out_stats.write().unwrap() = stats.clone();
             last_sync = std::time::Instant::now();
         }
 
-        let pkt = cap.next_packet().ok();
-        if let Some(pkt) = pkt {
-            if pkt.header.caplen >= 14 + 20 {
-                let data = pkt.data;
-                let eth_proto = u16::from_be_bytes(data[12..14].try_into().unwrap());
-                if eth_proto == ETHER_IPV4 {
-                    let ip = &data[14..];
-                    let ip_proto = ip[9];
-                    let ip_source = u32::from_be_bytes(ip[12..16].try_into().unwrap());
-                    let ip_dest = u32::from_be_bytes(ip[16..20].try_into().unwrap());
-                    if let Some(is_excluded) = &is_excluded {
-                        if is_excluded(ip_source) || is_excluded(ip_dest) {
-                            continue;
+        match cap.next_packet() {
+            Err(pcap::Error::TimeoutExpired) => {}
+            Err(e) => {
+                eprintln!("pcap error: {e}");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(pkt) => {
+                if pkt.header.caplen >= 14 + 20 {
+                    let data = pkt.data;
+                    let eth_proto = u16::from_be_bytes(data[12..14].try_into().unwrap());
+                    if eth_proto == ETHER_IPV4 {
+                        let ip = &data[14..];
+                        let ip_proto = ip[9];
+                        let ip_source = u32::from_be_bytes(ip[12..16].try_into().unwrap());
+                        let ip_dest = u32::from_be_bytes(ip[16..20].try_into().unwrap());
+                        if let Some(is_excluded) = &is_excluded {
+                            if is_excluded(ip_source) || is_excluded(ip_dest) {
+                                continue;
+                            }
                         }
-                    }
-                    let from_local = is_local(ip_source);
-                    let to_local = is_local(ip_dest);
-                    if from_local != to_local {
-                        let ip_entry = if from_local { ip_source } else { ip_dest };
-                        let ip_entry = if !stats.contains_key(&Some(ip_entry))
-                            && stats.len() >= max_tracking
-                        {
-                            None
-                        } else {
-                            Some(ip_entry)
-                        };
-                        let entry = stats.entry(ip_entry);
-                        let entry = entry.or_insert(ProtocolCounters::default());
-                        let item = match ip_proto {
-                            1 => &mut entry.icmp,
-                            6 => &mut entry.tcp,
-                            17 => &mut entry.udp,
-                            _ => &mut entry.other,
-                        };
-                        let item = if from_local {
-                            &mut item.outbound
-                        } else {
-                            &mut item.inbound
-                        };
-                        item.pkts += 1;
-                        item.bytes += pkt.header.len as u64;
+                        let from_local = is_local(ip_source);
+                        let to_local = is_local(ip_dest);
+                        if from_local != to_local {
+                            let ip_entry = if from_local { ip_source } else { ip_dest };
+                            let ip_entry = if !stats.contains_key(&Some(ip_entry))
+                                && stats.len() >= max_tracking
+                            {
+                                None
+                            } else {
+                                Some(ip_entry)
+                            };
+                            let entry = stats.entry(ip_entry).or_default();
+                            let item = match ip_proto {
+                                1 => &mut entry.icmp,
+                                6 => &mut entry.tcp,
+                                17 => &mut entry.udp,
+                                _ => &mut entry.other,
+                            };
+                            let item = if from_local {
+                                &mut item.outbound
+                            } else {
+                                &mut item.inbound
+                            };
+                            item.pkts += 1;
+                            item.bytes += pkt.header.len as u64;
+                        }
                     }
                 }
             }
@@ -184,7 +189,7 @@ fn run(
 async fn metrics(State(state): State<ServerState>) -> String {
     let mut result = String::new();
 
-    let stats = state.stats.lock().unwrap().clone();
+    let stats = state.stats.read().unwrap().clone();
 
     let mut ips = stats.keys().collect::<Vec<_>>();
     ips.sort();
@@ -236,10 +241,7 @@ async fn metrics(State(state): State<ServerState>) -> String {
             Direction::Inbound => "ip_dest",
             Direction::Outbound => "ip_source",
         };
-        let ip = ip.map(|ip| {
-            let ip = ip.to_be_bytes();
-            format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
-        });
+        let ip = ip.map(|ip| Ipv4Addr::from(ip).to_string());
         let ip = ip.as_deref().unwrap_or("other");
         let series_name = format!("txne_{direction}_{value_type}_total");
         result.push_str(&format!(
@@ -332,7 +334,7 @@ async fn main() {
         std::process::exit(1);
     }
 
-    let stats = Arc::new(Mutex::new(Stats::default()));
+    let stats = Arc::new(RwLock::new(Stats::default()));
     let state = ServerState {
         stats: stats.clone(),
     };
